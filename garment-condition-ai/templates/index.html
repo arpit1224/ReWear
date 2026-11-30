@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f4ef">
+  <title>ReWear — garment condition</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="{{ url_for('index') }}" aria-label="ReWear home">
+      <span class="brand-mark">t</span>
+      <span>Re<span class="brand-light">Wear</span></span>
+    </a>
+    <span class="topbar-note">THRIFT QUALITY DESK</span>
+  </header>
+
+  <main class="page-shell">
+    <section class="intro">
+      <div>
+        <p class="eyebrow">SECONDHAND, BETTER SORTED</p>
+        <h1>Give every garment<br>the <span>second look</span>.</h1>
+        <p class="intro-copy">Upload garment photos to estimate visible damage, review a condition grade and calculate a suggested resale price.</p>
+      </div>
+      <div class="intro-stamp" aria-hidden="true">
+        <span>PRE-LOVED</span>
+        <strong>↗</strong>
+        <span>RE-VALUED</span>
+      </div>
+    </section>
+
+    <aside class="notice" role="note">
+      <span class="notice-icon">!</span>
+      <div><strong>Prototype — not for real pricing yet</strong><br>{{ notice }}</div>
+    </aside>
+
+    {% if error %}
+    <div class="error-banner" role="alert">{{ error }}</div>
+    {% endif %}
+
+    <div class="workspace">
+      <section class="panel upload-panel">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">01 / GARMENT DETAILS</p>
+            <h2>Start an assessment</h2>
+          </div>
+          <span class="optional-tag">ABOUT 1 MIN</span>
+        </div>
+
+        <form action="{{ url_for('assess') }}" method="post" enctype="multipart/form-data" id="assessment-form">
+          <div class="upload-grid">
+            {% for side, label, hint in [('front', 'Front photo', 'Recommended · show the full front'), ('back', 'Back photo', 'Optional · show the full back')] %}
+            <label class="upload-card" for="{{ side }}-file">
+              <input id="{{ side }}-file" name="{{ side }}" type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp">
+              <span class="upload-preview" id="{{ side }}-preview">
+                <span class="upload-plus">+</span>
+                <span class="upload-caption">{{ label }}</span>
+              </span>
+              <span class="upload-help">{{ hint }}</span>
+            </label>
+            {% endfor %}
+          </div>
+          <p class="file-note">JPG, PNG or WEBP · maximum 12 MB per photo</p>
+
+          <div class="form-divider"></div>
+          <div class="form-row">
+            <label class="field-label" for="base-price">Original / reference price
+              <span class="field-hint">Used as the starting price</span>
+            </label>
+            <div class="price-input">
+              <span>₹</span>
+              <input id="base-price" name="base_price" type="number" min="1" step="1" placeholder="e.g. 2,000" value="{{ form.get('base_price', '') }}" required>
+            </div>
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="brand-tier">Brand position
+              <span class="field-hint">Applies a configurable brand factor</span>
+            </label>
+            <select id="brand-tier" name="brand_tier">
+              {% for value, label in [('budget', 'Budget'), ('mid-range', 'Mid-range'), ('premium', 'Premium')] %}
+              <option value="{{ value }}" {% if form.get('brand_tier', 'mid-range') == value %}selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <button class="submit-button" type="submit" id="submit-button">
+            <span>Assess garment</span><span aria-hidden="true">↗</span>
+          </button>
+          <p class="form-footnote">The estimate is a starting point. Staff should inspect and confirm every garment.</p>
+        </form>
+      </section>
+
+      <section class="right-column">
+        {% if result %}
+        <section class="panel result-panel" aria-live="polite">
+          <div class="section-heading result-heading">
+            <div>
+              <p class="eyebrow">02 / ASSESSMENT RESULT</p>
+              <h2>Your garment, reviewed</h2>
+            </div>
+            <a class="sheet-link" href="{{ result.sheet_url }}" target="_blank" rel="noopener">View report ↗</a>
+          </div>
+
+          <div class="result-summary">
+            <div class="grade grade-{{ result.grade.grade|lower }}">
+              <span class="grade-label">CONDITION</span>
+              <strong>{{ result.grade.grade }}</strong>
+              <span class="grade-status">{{ result.grade.status }}</span>
+            </div>
+            <div class="price-result">
+              <span class="metric-label">SUGGESTED RESALE</span>
+              <strong>₹{{ "{:,.0f}".format(result.price.suggested_price) }}</strong>
+              <span class="metric-note">Estimate · {{ result.price.brand_tier }}</span>
+            </div>
+          </div>
+
+          <div class="damage-strip">
+            <span><span class="metric-label">VISIBLE DAMAGE</span><strong>{{ "%.2f"|format(result.combined.damage_pct) }}%</strong></span>
+            <span class="damage-explainer">Based on estimated garment area</span>
+          </div>
+          <p class="grade-reason">{{ result.grade.grade_reason }}</p>
+
+          {% if result.grade.review_reasons %}
+          <div class="review-box">
+            <strong>Staff review recommended</strong>
+            <ul>{% for reason in result.grade.review_reasons %}<li>{{ reason }}</li>{% endfor %}</ul>
+          </div>
+          {% endif %}
+
+          <div class="view-results">
+            {% for view in result.views %}
+            <article class="view-card">
+              <img src="{{ view.image_url }}" alt="{{ view.name }} photo with detected defects annotated">
+              <div class="view-caption">
+                <strong>{{ view.name }}</strong>
+                <span>{{ "%.2f"|format(view.damage_pct) }}% damage</span>
+              </div>
+              {% if view.defects %}
+              <ul class="defect-list">{% for defect in view.defects %}<li>{{ defect.class }} · {{ "%.0f"|format(defect.confidence * 100) }}% confidence{% if defect.low_confidence %} · review{% endif %}</li>{% endfor %}</ul>
+              {% else %}
+              <p class="no-defects">No defects detected by this model</p>
+              {% endif %}
+            </article>
+            {% endfor %}
+          </div>
+          <p class="price-formula">{{ result.price.calculation }}</p>
+          <p class="result-disclaimer">{{ notice }}</p>
+        </section>
+        {% else %}
+        <section class="panel empty-panel">
+          <div class="empty-art" aria-hidden="true">
+            <div class="empty-orbit orbit-one"></div>
+            <div class="empty-orbit orbit-two"></div>
+            <div class="empty-garment">✳</div>
+            <span class="art-dot dot-one"></span><span class="art-dot dot-two"></span>
+          </div>
+          <p class="eyebrow">A LITTLE MORE LIFE IN EVERY THREAD</p>
+          <h2>Good finds deserve<br>a fair secondhand price.</h2>
+          <p>Your assessment will appear here with the condition grade, suggested price and annotated photos.</p>
+          <div class="empty-steps"><span>01&nbsp; Upload photos</span><i></i><span>02&nbsp; Review estimate</span></div>
+        </section>
+        {% endif %}
+
+        <section class="history-panel">
+          <div class="section-heading history-heading">
+            <div><p class="eyebrow">YOUR LOCAL DATABASE</p><h2>Recent assessments</h2></div>
+            <span class="history-count">{{ history|length }} SAVED</span>
+          </div>
+          {% if history %}
+          <div class="history-list">
+            {% for item in history %}
+            <a class="history-item" href="{{ url_for('show_assessment', assessment_id=item.id) }}">
+              <span class="history-grade grade-text-{{ item.grade|lower }}">{{ item.grade }}</span>
+              <span class="history-info"><strong>{{ item.created_at[:16].replace('T', ' ') }}</strong><small>{{ "%.2f"|format(item.damage_pct) }}% visible damage · {{ item.status|lower }}</small></span>
+              <span class="history-price">₹{{ "{:,.0f}".format(item.suggested_price) }}</span>
+              <span class="history-arrow">↗</span>
+            </a>
+            {% endfor %}
+          </div>
+          {% else %}
+          <p class="history-empty">Assessments you run on this computer will be saved here.</p>
+          {% endif %}
+        </section>
+      </section>
+    </div>
+  </main>
+  <footer class="footer"><span>ReWear</span><span>LOCAL PROTOTYPE · SQLITE HISTORY</span></footer>
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</body>
+</html>

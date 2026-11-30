@@ -1,0 +1,12 @@
+data/
+runs/
+outputs/
+colab_upload/
+models/*.pt
+reports/evaluation/
+__pycache__/
+*.pyc
+.DS_Store
+*.cache
+.venv/
+venv/

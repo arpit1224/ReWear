@@ -1,0 +1,130 @@
+# =============================================================================
+#  Garment Condition Assessment - central configuration
+# =============================================================================
+#  Every threshold, factor and path used by the project lives here, so you can
+#  change the behaviour of the system WITHOUT editing Python code.
+#  Values marked "preliminary" are design assumptions that have not yet been
+#  validated against real resale data - document any changes in your report.
+# =============================================================================
+
+paths:
+  raw_images_dir: data/raw_images               # images downloaded in step 2
+  candidates_csv: data/annotation_candidates.csv
+  annotations_coco: data/annotations/instances_default.json   # CVAT "COCO 1.0" export
+  skip_list: data/annotations/skip_images.txt   # images to exclude (defect not visible, blurry...)
+  yolo_dataset_dir: data/yolo_dataset           # created in step 3
+  weights: models/defect_seg_best.pt            # trained hole/stain model (created in step 4)
+  garment_weights: models/garment_seg_best.pt   # OPTIONAL trained garment model (step 4 --task garment)
+  outputs_dir: outputs
+  reports_dir: reports
+
+dataset:
+  zenodo_url: "https://zenodo.org/api/records/13788681/files/clothing_v3.zip/content"
+  # Folders whose labels include damage LOCATION hints (damageimage / damageloc).
+  # Found by inspecting the dataset: station1 from Jun 2023 and all of station2.
+  preferred_folders:
+    - station2/dec2023
+    - station2/jan2024
+    - station2/feb2024
+    - station2/mar2024
+    - station2/apr2024
+    - station2/may2024
+    - station1/jul2023
+    - station1/aug2023
+    - station1/sep2023
+    - station1/oct2023
+    - station1/nov2023
+    - station1/dec2023
+    - station1/jan2024
+    - station1/feb2024
+    - station1/mar2024
+    - station1/apr2024
+    - station1/may2024
+
+# Class order for the YOLO model. DO NOT change the order after training.
+classes: [hole, stain]
+
+preprocessing:
+  working_long_side: 1280     # every input image is resized so its longest side = this
+  garment_segmentation:
+    # auto   = use the trained YOLO garment model (paths.garment_weights) if it exists, else OpenCV
+    # opencv = classical OpenCV GrabCut (no training needed)
+    # yolo   = trained YOLO garment model only
+    method: auto
+    yolo_imgsz: 640
+    yolo_conf: 0.40
+    analysis_long_side: 640    # OpenCV: garment mask is computed at this size, then upscaled
+    median_blur: 7             # removes thin grid lines / tape before colour analysis
+    border_frac: 0.04          # outer strip of the image used to learn the background colour
+    chroma_scale: 10.0         # colour difference (Lab a/b) that counts as "clearly not background"
+    darkness_scale: 45.0       # brightness drop (Lab L) that counts as "clearly not background"
+    grid_line_contrast: 25     # how much darker than its surroundings a grid line must be
+    grid_min_line_length: 25   # straight segments shorter than this (px) are texture, not grid
+    grid_density_window: 51    # window (px, ~1 grid square) for measuring grid-line density
+    grid_presence_density: 0.03  # border density above this -> photo has a grid table
+    grid_absent_density: 0.012   # density below this -> grid hidden -> probably garment
+    grabcut_iterations: 5
+    open_kernel: 7             # morphological opening removes thin lines (tape, grid)
+    min_component_frac: 0.15   # drop blobs smaller than 15% of the largest blob (camera stand etc.)
+    fill_holes_max_frac: 0.05  # interior gaps smaller than 5% of garment are filled (fabric holes)
+    min_garment_frac: 0.04     # garment smaller than 4% of the image  -> segmentation suspicious
+    max_garment_frac: 0.85     # garment larger than 85% of the image  -> segmentation suspicious
+
+detection:
+  imgsz: 1280                 # must match the training image size
+  conf_min: 0.25              # detections below this confidence are discarded
+  conf_confident: 0.50        # detections below this are reported as LOW CONFIDENCE
+  iou_nms: 0.50
+  min_garment_overlap: 0.50   # a defect must lie at least 50% on the garment, else ignored
+  min_defect_pixels: 15       # ignore specks smaller than this (noise)
+  device: auto                # auto = CUDA GPU if available, else Apple MPS, else CPU
+
+grading:                      # preliminary thresholds
+  a_max_spot_pct: 0.10        # Grade A allows ONE stain no larger than 0.10% of the garment
+  b_max_pct: 2.0              # B: total damage < 2%
+  c_max_pct: 8.0              # C: 2% - 8%;  D: > 8%
+  d_min_hole_count: 2         # "multiple holes" -> D (counts confident holes only)
+  d_single_hole_pct: 1.0      # any single hole >= 1% of the garment -> D (severe even if total is small)
+  area_uncertainty_rel: 0.25  # mask areas are assumed accurate to +/-25% when checking boundaries
+
+views:
+  # How front + back are combined:
+  #   area_weighted : (front defect px + back defect px) / (front garment px + back garment px)
+  #   worst_view    : grade on the view with the higher damage %
+  combine: area_weighted
+  max_area_ratio: 1.40        # front/back garment areas differing more than this -> flag for review
+
+pricing:                      # preliminary factors - not yet validated against sales data
+  currency_symbol: "₹"
+  currency_text: "Rs."        # used inside images (OpenCV fonts cannot draw the ₹ symbol)
+  condition_factors: {A: 0.60, B: 0.45, C: 0.25, D: 0.10}
+  brand_factors: {budget: 0.90, mid-range: 1.00, premium: 1.20}
+
+training:
+  model: yolo26s-seg.pt       # pretrained starting point (alternatives: yolo11s-seg.pt, yolo26n-seg.pt)
+  epochs: 150
+  patience: 30                # stop early if validation mAP has not improved for 30 epochs
+  imgsz: 1280
+  batch: 8                    # lower to 4 if Colab runs out of GPU memory
+  seed: 42
+  split: {train: 0.70, val: 0.20, test: 0.10}
+  # Online augmentation done by Ultralytics - applied to the TRAINING set only.
+  online_augmentation:
+    fliplr: 0.5               # horizontal flip, 50% of the time
+    flipud: 0.0
+    degrees: 5.0              # small rotations (+/- 5 degrees)
+    hsv_v: 0.30               # brightness change (+/- 30%)
+    hsv_s: 0.30               # saturation change
+    hsv_h: 0.0                # no hue shift - stain colour is informative
+    translate: 0.05
+    scale: 0.20
+    mosaic: 0.0               # off: keeps augmentation to the simple, explainable set
+    mixup: 0.0
+    copy_paste: 0.0
+  # Offline augmentation done in step 3 - extra copies of TRAINING images only.
+  offline_augmentation:
+    copies_per_image: 1
+    contrast_range: [0.80, 1.25]
+    brightness_range: [-20, 20]
+    blur_probability: 0.5
+    blur_kernel_sizes: [3, 5] # slight Gaussian blur

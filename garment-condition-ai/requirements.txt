@@ -1,0 +1,7 @@
+ultralytics>=8.4.0      # YOLO segmentation (installs PyTorch)
+Flask>=3.0              # local upload and assessment website
+opencv-python>=4.9      # image processing, garment isolation
+numpy>=1.24             # pixel calculations
+pyyaml>=6.0             # config.yaml
+matplotlib>=3.7         # evaluation plots
+pycocotools>=2.0.7      # only needed for Roboflow's compressed RLE masks
