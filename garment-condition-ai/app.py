@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -39,10 +40,11 @@ logger = logging.getLogger(__name__)
 
 def create_app(test_config=None):
     app = Flask(__name__)
+    runtime_root = Path("/tmp") if os.environ.get("VERCEL") else PROJECT_ROOT
     app.config.from_mapping(
-        DATABASE=PROJECT_ROOT / "data" / "web_assessments.sqlite3",
-        UPLOADS=PROJECT_ROOT / "outputs" / "web_uploads",
-        RESULTS=PROJECT_ROOT / "outputs" / "web_assessments",
+        DATABASE=runtime_root / "data" / "web_assessments.sqlite3",
+        UPLOADS=runtime_root / "outputs" / "web_uploads",
+        RESULTS=runtime_root / "outputs" / "web_assessments",
         MAX_CONTENT_LENGTH=25 * 1024 * 1024,
         ASSESSOR=None,
     )
@@ -111,6 +113,16 @@ def create_app(test_config=None):
             return redirect(url_for("show_assessment", assessment_id=assessment_id))
         except ValueError as exc:
             return _render_index(app, error=str(exc), form=form), 400
+        except ImportError as exc:
+            logger.exception("The trained model runtime is unavailable")
+            return _render_index(
+                app,
+                error=(
+                    "Assessment inference is unavailable on this web deployment. "
+                    "The YOLO runtime is too large for Vercel's serverless bundle."
+                ),
+                form=form,
+            ), 503
         except FileNotFoundError as exc:
             logger.exception("Model or input file is missing")
             return _render_index(

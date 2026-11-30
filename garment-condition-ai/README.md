@@ -44,7 +44,7 @@ From the project folder, install the Python requirements into your virtual envir
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-training.txt
 python app.py
 ```
 
@@ -57,6 +57,20 @@ This is a local development prototype, not a public production service: it has n
 multi-user access controls. Its model and pricing estimates need real annotated data and resale-sales
 validation before they can be used commercially.
 
+## Deploy the website to Vercel
+
+Vercel deployment uses [vercel.json](vercel.json) and [requirements-vercel.txt](requirements-vercel.txt),
+which intentionally exclude Ultralytics/PyTorch. That keeps the serverless bundle below Vercel's 250 MB limit.
+
+In the Vercel project settings:
+
+1. Choose **Other** as the framework preset.
+2. Set the root directory to the folder that contains `app.py` and `vercel.json`.
+3. Deploy from the `main` branch.
+
+The hosted website can open and accept uploads, but YOLO inference requires a host with enough memory for
+PyTorch (for example, a VM or GPU service). Vercel will display a clear 503 message instead of crashing.
+
 ---
 
 ## 0. One-time setup (Mac)
@@ -67,7 +81,7 @@ If you ever need to recreate it:
 ```bash
 conda create -n garment python=3.11 -y
 conda activate garment
-pip install -r requirements.txt
+pip install -r requirements-training.txt
 ```
 
 **VS Code:**
