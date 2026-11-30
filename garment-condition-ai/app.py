@@ -40,7 +40,13 @@ logger = logging.getLogger(__name__)
 
 def create_app(test_config=None):
     app = Flask(__name__)
-    runtime_root = Path("/tmp") if os.environ.get("VERCEL") else PROJECT_ROOT
+    persistent_root = os.environ.get("RENDER_DISK_PATH")
+    if persistent_root:
+        runtime_root = Path(persistent_root)
+    elif os.environ.get("VERCEL"):
+        runtime_root = Path("/tmp")
+    else:
+        runtime_root = PROJECT_ROOT
     app.config.from_mapping(
         DATABASE=runtime_root / "data" / "web_assessments.sqlite3",
         UPLOADS=runtime_root / "outputs" / "web_uploads",
@@ -55,6 +61,15 @@ def create_app(test_config=None):
     Path(app.config["UPLOADS"]).mkdir(parents=True, exist_ok=True)
     Path(app.config["RESULTS"]).mkdir(parents=True, exist_ok=True)
     _initialize_database(app.config["DATABASE"])
+
+    @app.get("/api/health")
+    def health():
+        from flask import jsonify
+
+        return jsonify({
+            "status": "ok",
+            "inference_ready": (PROJECT_ROOT / "models" / "defect_seg_best.pt").exists(),
+        })
 
     @app.get("/")
     def index():

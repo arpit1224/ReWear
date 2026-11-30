@@ -1,5 +1,6 @@
 from contextlib import closing
 import io
+import gc
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,7 +52,13 @@ class AssessmentWebsiteTests(unittest.TestCase):
         self.client = self.app.test_client()
 
     def tearDown(self):
+        gc.collect()
         self.temp_dir.cleanup()
+
+    def test_health_endpoint_reports_status(self):
+        response = self.client.get("/api/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'"status":"ok"', response.data)
 
     def test_homepage_explains_model_readiness(self):
         response = self.client.get("/")

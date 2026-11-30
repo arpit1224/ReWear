@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: rewear-garment-ai
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: RENDER_DISK_PATH
+        value: /var/data
+    disk:
+      name: rewear-data
+      mountPath: /var/data
+      sizeGB: 1

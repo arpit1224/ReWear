@@ -71,6 +71,18 @@ In the Vercel project settings:
 The hosted website can open and accept uploads, but YOLO inference requires a host with enough memory for
 PyTorch (for example, a VM or GPU service). Vercel will display a clear 503 message instead of crashing.
 
+## Deploy the full application on Render
+
+The repository includes [Dockerfile](Dockerfile) and [render.yaml](render.yaml) for a Render Blueprint deployment:
+
+1. Push the repository to GitHub.
+2. Open Render and choose **New → Blueprint**.
+3. Select the repository.
+4. Render installs [requirements-training.txt](requirements-training.txt), including Ultralytics/PyTorch and Gunicorn.
+5. Open the public Render URL. `/api/health` should report `inference_ready: true`.
+
+Render runs the complete Flask UI and YOLO pipeline. Do not use the Vercel URL for assessments.
+
 ---
 
 ## 0. One-time setup (Mac)
