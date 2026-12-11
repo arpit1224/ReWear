@@ -1,7 +1,10 @@
+import csv
+import io
 import json
 import logging
 import math
 import os
+import shutil
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -10,20 +13,30 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from flask import Flask, abort, redirect, render_template, request, send_from_directory, url_for
+from flask import (
+    Flask, Response, abort, redirect, render_template, request,
+    send_from_directory, url_for,
+)
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from garment_ai.config import PROJECT_ROOT, load_config
-from garment_ai.pipeline import GarmentAssessor
-from garment_ai.pricing import normalise_tier
+from garment_ai.gemini_pipeline import GeminiGarmentAssessor
+from garment_ai.pricing import normalise_tier, suggest_price
 
 
 MODEL_NOTICE = (
-    "Demo only: the current defect weights were smoke-trained on synthetic masks. "
-    "They are not validated and must not be used to price real garments."
+    "AI-powered visual assessment using Gemini. Damage percentages are "
+    "approximate visual estimates, not pixel measurements. All grades and "
+    "prices require human verification. Pricing factors are preliminary."
 )
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
+GRADES = "ABCD"
+MAX_NOTE_CHARS = 500
 MEDIA_FILENAMES = {
     f"{view}_{suffix}"
     for view in ("front", "back")
@@ -68,17 +81,12 @@ def create_app(test_config=None):
 
         return jsonify({
             "status": "ok",
-            "inference_ready": (PROJECT_ROOT / "models" / "defect_seg_best.pt").exists(),
+            "inference_ready": bool(os.environ.get("GEMINI_API_KEY")),
         })
 
     @app.get("/")
     def index():
-        return render_template(
-            "index.html",
-            notice=MODEL_NOTICE,
-            history=_recent_assessments(app.config["DATABASE"]),
-            form={},
-        )
+        return _render_index(app)
 
     @app.post("/assess")
     def assess():
@@ -125,21 +133,28 @@ def create_app(test_config=None):
             _save_assessment(
                 app.config["DATABASE"], assessment_id, report, brand_tier
             )
-            return redirect(url_for("show_assessment", assessment_id=assessment_id))
+            return redirect(
+                url_for(
+                    "show_assessment",
+                    assessment_id=assessment_id,
+                    saved=1,
+                    _anchor="assessment",
+                )
+            )
         except ValueError as exc:
             return _render_index(app, error=str(exc), form=form), 400
         except ImportError as exc:
-            logger.exception("The trained model runtime is unavailable")
+            logger.exception("Gemini assessment runtime is unavailable")
             return _render_index(
                 app,
                 error=(
-                    "Assessment inference is unavailable on this web deployment. "
-                    "The YOLO runtime is too large for Vercel's serverless bundle."
+                    "Gemini assessment is unavailable. Check that the Gemini SDK "
+                    "is installed and the application environment is configured correctly."
                 ),
                 form=form,
             ), 503
         except FileNotFoundError as exc:
-            logger.exception("Model or input file is missing")
+            logger.exception("Gemini model or input file is missing")
             return _render_index(
                 app,
                 error=f"Cannot run assessment: {exc}",
@@ -161,15 +176,58 @@ def create_app(test_config=None):
         if row is None:
             abort(404)
         report = json.loads(row["report_json"])
-        result = _present_result(assessment_id, report)
-        return render_template(
-            "index.html",
-            notice=MODEL_NOTICE,
-            history=_recent_assessments(app.config["DATABASE"]),
+        result = _present_result(assessment_id, report, row)
+        return _render_index(
+            app,
             result=result,
-            form={"base_price": report["inputs"]["base_price"],
+            just_saved=request.args.get("saved") == "1",
+            just_reviewed=request.args.get("reviewed") == "1",
+            form={"base_price": f'{report["inputs"]["base_price"]:g}',
                   "brand_tier": row["brand_tier"]},
         )
+
+    @app.post("/assessments/<assessment_id>/review")
+    def review_assessment(assessment_id):
+        database = app.config["DATABASE"]
+        row = _get_assessment(database, assessment_id)
+        if row is None:
+            abort(404)
+        if request.form.get("action") == "reopen":
+            _store_review(database, assessment_id, None, None, None)
+            return redirect(url_for("show_assessment", assessment_id=assessment_id,
+                                    _anchor="passport"))
+
+        report = json.loads(row["report_json"])
+        grade = request.form.get("grade", "").strip().upper()
+        if grade not in GRADES:
+            abort(400, "Choose a grade from A to D.")
+        price_text = request.form.get("price", "").replace(",", "").strip()
+        if price_text:
+            try:
+                final_price = float(price_text)
+            except ValueError:
+                abort(400, "Enter a valid price.")
+            if not math.isfinite(final_price) or final_price <= 0:
+                abort(400, "The price must be greater than zero.")
+        else:
+            final_price = suggest_price(
+                report["inputs"]["base_price"], grade, row["brand_tier"], load_config()
+            )["suggested_price"]
+        note = request.form.get("note", "").strip()[:MAX_NOTE_CHARS] or None
+        _store_review(database, assessment_id, grade, round(final_price, 2), note)
+        return redirect(url_for("show_assessment", assessment_id=assessment_id,
+                                reviewed=1, _anchor="passport"))
+
+    @app.post("/assessments/<assessment_id>/delete")
+    def delete_assessment(assessment_id):
+        database = app.config["DATABASE"]
+        if _get_assessment(database, assessment_id) is None:
+            abort(404)
+        with closing_db(database) as connection:
+            connection.execute("DELETE FROM assessments WHERE id = ?", (assessment_id,))
+        for folder in (app.config["RESULTS"], app.config["UPLOADS"]):
+            shutil.rmtree(Path(folder) / assessment_id, ignore_errors=True)
+        return redirect(url_for("index", removed=1, _anchor="inventory"))
 
     @app.get("/media/<assessment_id>/<filename>")
     def media(assessment_id, filename):
@@ -182,6 +240,14 @@ def create_app(test_config=None):
             filename,
         )
 
+    @app.get("/inventory.csv")
+    def inventory_csv():
+        return Response(
+            _inventory_csv(app.config["DATABASE"]),
+            mimetype="text/csv",
+            headers={"Content-Disposition": "attachment; filename=rewear-inventory.csv"},
+        )
+
     @app.errorhandler(RequestEntityTooLarge)
     def too_large(_error):
         return _render_index(
@@ -191,19 +257,44 @@ def create_app(test_config=None):
     return app
 
 
-def _render_index(app, error=None, form=None):
+def _render_index(app, error=None, form=None, **context):
+    config = load_config()
     return render_template(
         "index.html",
         notice=MODEL_NOTICE,
         history=_recent_assessments(app.config["DATABASE"]),
+        inventory=_inventory_summary(app.config["DATABASE"]),
+        pricing=_pricing_public(config),
+        grading=_grading_standard(config),
+        inference_ready=bool(app.config["ASSESSOR"] or os.environ.get("GEMINI_API_KEY")),
+        removed=request.args.get("removed") == "1",
         error=error,
         form=form or {},
+        **context,
     )
+
+
+class closing_db:
+    """sqlite3's own context manager commits but never closes the connection."""
+
+    def __init__(self, database):
+        self.connection = sqlite3.connect(database)
+        self.connection.row_factory = sqlite3.Row
+
+    def __enter__(self):
+        return self.connection
+
+    def __exit__(self, exc_type, *_):
+        try:
+            if exc_type is None:
+                self.connection.commit()
+        finally:
+            self.connection.close()
 
 
 @lru_cache(maxsize=1)
 def _get_assessor():
-    return GarmentAssessor(load_config())
+    return GeminiGarmentAssessor(load_config())
 
 
 def _read_upload(upload, view_name):
@@ -221,8 +312,19 @@ def _read_upload(upload, view_name):
     return suffix, content
 
 
+REVIEW_COLUMNS = {
+    "reviewed_grade": "TEXT",
+    "final_price": "REAL",
+    "review_note": "TEXT",
+    "reviewed_at": "TEXT",
+}
+# The seller's check wins over the AI's suggestion wherever a final value is shown.
+FINAL_GRADE = "COALESCE(reviewed_grade, grade)"
+FINAL_PRICE = "COALESCE(final_price, suggested_price)"
+
+
 def _initialize_database(database):
-    with sqlite3.connect(database) as connection:
+    with closing_db(database) as connection:
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS assessments (
@@ -237,12 +339,31 @@ def _initialize_database(database):
             )
             """
         )
+        existing = {row[1] for row in connection.execute("PRAGMA table_info(assessments)")}
+        for column, kind in REVIEW_COLUMNS.items():
+            if column not in existing:
+                connection.execute(f"ALTER TABLE assessments ADD COLUMN {column} {kind}")
+
+
+def _store_review(database, assessment_id, grade, final_price, note):
+    reviewed_at = (
+        datetime.now(timezone.utc).isoformat(timespec="seconds") if grade else None
+    )
+    with closing_db(database) as connection:
+        connection.execute(
+            """
+            UPDATE assessments
+            SET reviewed_grade = ?, final_price = ?, review_note = ?, reviewed_at = ?
+            WHERE id = ?
+            """,
+            (grade, final_price, note, reviewed_at, assessment_id),
+        )
 
 
 def _save_assessment(database, assessment_id, report, brand_tier):
     grade = report["grade"]
     price = report["price"]
-    with sqlite3.connect(database) as connection:
+    with closing_db(database) as connection:
         connection.execute(
             """
             INSERT INTO assessments
@@ -266,27 +387,262 @@ def _save_assessment(database, assessment_id, report, brand_tier):
 def _get_assessment(database, assessment_id):
     if not assessment_id.isalnum() or len(assessment_id) != 32:
         return None
-    with sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
+    with closing_db(database) as connection:
         return connection.execute(
             "SELECT * FROM assessments WHERE id = ?", (assessment_id,)
         ).fetchone()
 
 
-def _recent_assessments(database, limit=8):
-    with sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
+def _recent_assessments(database, limit=24):
+    with closing_db(database) as connection:
         rows = connection.execute(
-            """
-            SELECT id, created_at, grade, status, damage_pct, suggested_price
+            f"""
+            SELECT id, created_at, {FINAL_GRADE} AS grade, status, damage_pct,
+                   {FINAL_PRICE} AS suggested_price, brand_tier,
+                   reviewed_at IS NOT NULL AS reviewed, report_json
             FROM assessments ORDER BY created_at DESC LIMIT ?
             """,
             (limit,),
         ).fetchall()
-    return [dict(row) for row in rows]
+    items = []
+    for row in rows:
+        item = dict(row)
+        try:
+            report = json.loads(item.pop("report_json"))
+        except (TypeError, ValueError):
+            report = {}
+        views = report.get("views") or {}
+        profile = _garment_profile(views)
+        item["title"] = profile["title"]
+        item["day"] = _day(item["created_at"]) or item["created_at"][:10]
+        item["category"] = profile["category"]
+        item["thumb_url"] = (
+            url_for("media", assessment_id=item["id"],
+                    filename=f"{next(iter(views))}_3_annotated.jpg")
+            if views else None
+        )
+        items.append(item)
+    return items
 
 
-def _present_result(assessment_id, report):
+_UNKNOWN_VALUES = {"", "unknown", "n/a", "na", "none", "null", "not visible"}
+
+
+def _garment_profile(views):
+    """Summarise the garment details Gemini reported across the uploaded views."""
+    view_list = list(views.values())
+
+    def pick(key):
+        for view in view_list:
+            value = str(view.get(key) or "").strip()
+            if value.lower() not in _UNKNOWN_VALUES:
+                return value
+        return None
+
+    wear = []
+    for view in view_list:
+        for note in view.get("wear_observations") or []:
+            note = str(note).strip()
+            if note and note not in wear:
+                wear.append(note)
+
+    defects = []
+    for name, view in views.items():
+        for defect in view.get("defects") or []:
+            defects.append({
+                "view": name.title(),
+                "type": str(defect.get("class", "other")).replace("_", " "),
+                "description": defect.get("description") or "",
+                "severity": str(defect.get("severity") or "minor").lower(),
+                "confidence": defect.get("confidence"),
+                "low_confidence": defect.get("low_confidence", False),
+            })
+
+    garment_type = pick("garment_type")
+    colour = pick("colour")
+    title = " ".join(part for part in (colour, garment_type) if part)
+    return {
+        "title": title.title() if title else "Your piece",
+        "garment_type": garment_type,
+        "category": pick("category"),
+        "colour": colour,
+        "brand": pick("brand"),
+        "visible_condition": pick("visible_condition"),
+        "observation": pick("overall_observation"),
+        "image_quality": {
+            name.title(): view.get("image_quality")
+            for name, view in views.items() if view.get("image_quality")
+        },
+        "wear": wear,
+        "defects": defects,
+    }
+
+
+def _pricing_public(config=None):
+    """The pricing factors the page shows and uses for its live estimate."""
+    config = config or load_config()
+    pricing = config["pricing"]
+    return {
+        "currency": pricing["currency_symbol"],
+        "condition_factors": pricing["condition_factors"],
+        "brand_factors": pricing["brand_factors"],
+    }
+
+
+def _grading_standard(config=None):
+    """The A-D rules from config.yaml, written for sellers."""
+    config = config or load_config()
+    g = config["grading"]
+    factors = config["pricing"]["condition_factors"]
+    rules = {
+        "A": ("Like new", f"No visible defects, or one tiny stain up to {g['a_max_spot_pct']:g}% of the garment."),
+        "B": ("Light wear", f"Minor visible damage, under {g['b_max_pct']:g}% of the garment in total."),
+        "C": ("Visible wear", f"Moderate damage, between {g['b_max_pct']:g}% and {g['c_max_pct']:g}% of the garment."),
+        "D": ("Heavy wear", f"Over {g['c_max_pct']:g}% damaged, {g['d_min_hole_count']} or more holes, or one hole of {g['d_single_hole_pct']:g}% or more."),
+    }
+    return [
+        {"grade": grade, "label": label, "rule": rule, "factor": factors[grade]}
+        for grade, (label, rule) in rules.items()
+    ]
+
+
+def _inventory_summary(database):
+    with closing_db(database) as connection:
+        rows = connection.execute(
+            f"""
+            SELECT {FINAL_GRADE} AS grade, {FINAL_PRICE} AS price, damage_pct,
+                   reviewed_at IS NOT NULL AS reviewed
+            FROM assessments
+            """
+        ).fetchall()
+    grades = {grade: 0 for grade in GRADES}
+    for row in rows:
+        grades[row["grade"]] = grades.get(row["grade"], 0) + 1
+    ready = [row for row in rows if row["reviewed"]]
+    return {
+        "count": len(rows),
+        "ready": len(ready),
+        "pending": len(rows) - len(ready),
+        "total_value": sum(row["price"] for row in rows),
+        "ready_value": sum(row["price"] for row in ready),
+        "avg_damage": (sum(row["damage_pct"] for row in rows) / len(rows)) if rows else 0.0,
+        "grades": grades,
+    }
+
+
+def _csv_safe(value):
+    """Stop spreadsheet apps from treating AI-written text as a formula."""
+    text = "" if value is None else str(value)
+    return f"'{text}" if text[:1] in ("=", "+", "-", "@") else text
+
+
+def _inventory_csv(database):
+    with closing_db(database) as connection:
+        rows = connection.execute(
+            "SELECT * FROM assessments ORDER BY created_at DESC"
+        ).fetchall()
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow([
+        "id", "assessed_at", "item", "category", "colour", "brand", "ai_grade",
+        "final_grade", "status", "visible_damage_pct", "original_price",
+        "brand_tier", "ai_suggested_price", "final_price", "seller_note",
+    ])
+    for row in rows:
+        try:
+            report = json.loads(row["report_json"])
+        except (TypeError, ValueError):
+            report = {}
+        profile = _garment_profile(report.get("views") or {})
+        reviewed = row["reviewed_at"] is not None
+        writer.writerow([_csv_safe(value) for value in (
+            row["id"], row["created_at"], profile["title"], profile["category"],
+            profile["colour"], profile["brand"], row["grade"],
+            row["reviewed_grade"] or row["grade"],
+            "ready to list" if reviewed else "needs check",
+            f'{row["damage_pct"]:.2f}', (report.get("inputs") or {}).get("base_price", ""),
+            row["brand_tier"], f'{row["suggested_price"]:.0f}',
+            f'{(row["final_price"] or row["suggested_price"]):.0f}', row["review_note"] or "",
+        )])
+    return buffer.getvalue()
+
+
+def _sentence(text):
+    text = str(text).strip()
+    if not text:
+        return ""
+    text = text[0].upper() + text[1:]
+    return text if text.endswith((".", "!", "?")) else f"{text}."
+
+
+def _listing_copy(profile, grade, final_price):
+    """Draft marketplace copy from the assessment, for the seller to edit."""
+    name = " ".join(
+        part for part in (profile["brand"], profile["colour"], profile["garment_type"]) if part
+    ).strip()
+    title = f"{name.title() if name else 'Pre-loved garment'} | Grade {grade}"
+    lines = []
+    if profile["observation"]:
+        lines.append(_sentence(profile["observation"]))
+    condition = f"Condition: Grade {grade}"
+    if profile["visible_condition"]:
+        condition += f" ({profile['visible_condition'].lower()})"
+    lines.append(condition + ".")
+    if profile["defects"]:
+        notes = []
+        for defect in profile["defects"]:
+            note = f"{defect['severity']} {defect['type']} ({defect['view'].lower()})"
+            if defect["description"]:
+                note += f": {defect['description'].rstrip('.')}"
+            notes.append(note)
+        lines.append("Visible details, disclosed: " + "; ".join(notes) + ".")
+    else:
+        lines.append("No visible defects were found in the photos.")
+    if profile["wear"]:
+        lines.append("Wear: " + ", ".join(w.rstrip(".").lower() for w in profile["wear"]) + ".")
+    if profile["category"]:
+        lines.append(f"Category: {profile['category'].lower()}.")
+    lines.append(f"Price: \u20b9{final_price:,.0f}.")
+    return {"title": title, "description": " ".join(lines)}
+
+
+def _day(timestamp):
+    try:
+        return datetime.fromisoformat(timestamp).strftime("%d %b %Y").lstrip("0")
+    except (TypeError, ValueError):
+        return None
+
+
+def _present_review(report, row):
+    """What the seller confirmed, next to what the AI proposed."""
+    ai_grade = report["grade"]["grade"]
+    ai_price = report["price"]["suggested_price"]
+    done = row is not None and row["reviewed_at"] is not None
+    grade = row["reviewed_grade"] if done else ai_grade
+    price = row["final_price"] if done else ai_price
+    formula = report["price"]
+    if done and grade != ai_grade:
+        formula = suggest_price(
+            report["inputs"]["base_price"], grade, report["price"]["brand_tier"], load_config()
+        )
+    return {
+        "done": done,
+        "grade": grade,
+        "price": price,
+        "ai_grade": ai_grade,
+        "ai_price": ai_price,
+        "grade_changed": done and grade != ai_grade,
+        "price_overridden": done and abs(price - formula["suggested_price"]) >= 0.5,
+        "formula": formula,
+        "note": row["review_note"] if done else None,
+        "reviewed_on": _day(row["reviewed_at"]) if done else None,
+        "possible_grades": report["grade"].get("possible_grades") or [ai_grade],
+    }
+
+
+def _present_result(assessment_id, report, row=None):
+    profile = _garment_profile(report["views"])
+    review = _present_review(report, row)
     views = []
     for name, view in report["views"].items():
         annotated = f"{name}_3_annotated.jpg"
@@ -303,6 +659,9 @@ def _present_result(assessment_id, report):
         "grade": report["grade"],
         "combined": report["combined"],
         "price": report["price"],
+        "profile": profile,
+        "review": review,
+        "listing": _listing_copy(profile, review["grade"], review["price"]),
         "views": views,
         "sheet_url": url_for(
             "media",

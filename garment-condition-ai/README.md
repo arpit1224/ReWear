@@ -53,6 +53,12 @@ reference price, and choose a brand tier. The website displays the condition est
 percentage, annotated views and configured price calculation. Assessments are saved locally and shown in
 the recent-history list. Keep the server running in the terminal while using the site.
 
+Every new assessment starts as **Needs your check**. On the result, the seller confirms or corrects the A–D
+grade and can set their own price (left empty, the formula price for the chosen grade is used). Checked
+pieces count as **Ready to list**. The inventory, the listing copy and `/inventory.csv` use the seller's
+final grade and price, and the CSV keeps the AI's original grade and price next to them, so you can
+compare the two when you calibrate the factors in `config.yaml`.
+
 This is a local development prototype, not a public production service: it has no staff accounts or
 multi-user access controls. Its model and pricing estimates need real annotated data and resale-sales
 validation before they can be used commercially.
