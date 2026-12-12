@@ -1,5 +1,6 @@
 from contextlib import closing
 import io
+import shutil
 import gc
 import tempfile
 import unittest
@@ -15,7 +16,10 @@ class FakeAssessor:
         output = Path(out_dir)
         output.mkdir(parents=True)
         (output / "assessment_sheet.jpg").write_bytes(b"sheet")
-        (output / "front_3_annotated.jpg").write_bytes(b"annotated")
+        shutil.copy(
+            PROJECT_ROOT / "sample_images" / "front_2023_12_28_10_34_50.jpg",
+            output / "front_3_annotated.jpg",
+        )
         return {
             "inputs": {"base_price": base_price},
             "grade": {
@@ -147,7 +151,7 @@ class AssessmentWebsiteTests(unittest.TestCase):
 
         home = self.client.get("/").data
         self.assertIn(b"Blue Shirt", home)
-        self.assertIn(b"front_3_annotated.jpg", home)
+        self.assertIn(b"data:image/jpeg;base64,", home)
         self.assertNotIn(b"Saved to your inventory", home)
 
 
@@ -166,6 +170,26 @@ class AssessmentWebsiteTests(unittest.TestCase):
             },
             content_type="multipart/form-data",
         )
+
+    def test_photos_survive_when_saved_files_disappear(self):
+        # Vercel keeps files only briefly; the photo must still show.
+        location = self._assess().headers["Location"]
+        assessment_id = location.split("/")[-1].split("?")[0]
+        shutil.rmtree(Path(self.app.config["RESULTS"]) / assessment_id)
+
+        page = self.client.get(location).data
+        self.assertIn(b'src="data:image/jpeg;base64,', page)
+        home = self.client.get("/").data
+        self.assertIn(b'src="data:image/jpeg;base64,', home)
+        image = self.client.get(f"/media/{assessment_id}/front_3_annotated.jpg")
+        self.assertEqual(image.status_code, 200)
+        self.assertTrue(image.data.startswith(b"\xff\xd8"))
+        sheet = self.client.get(f"/media/{assessment_id}/assessment_sheet.jpg")
+        self.assertEqual(sheet.status_code, 404)  # fake sheet is not a real image
+
+        self.client.post(f"/assessments/{assessment_id}/delete")
+        gone = self.client.get(f"/media/{assessment_id}/front_3_annotated.jpg")
+        self.assertEqual(gone.status_code, 404)
 
     def test_result_includes_ready_to_paste_listing(self):
         page = self.client.get(self._assess().headers["Location"]).data

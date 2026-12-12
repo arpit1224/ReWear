@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import base64
 import shutil
 import sqlite3
 import uuid
@@ -14,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from flask import (
-    Flask, Response, abort, redirect, render_template, request,
+    Flask, Response, abort, current_app, redirect, render_template, request,
     send_from_directory, url_for,
 )
 from werkzeug.exceptions import RequestEntityTooLarge
@@ -136,6 +137,10 @@ def create_app(test_config=None):
             _save_assessment(
                 app.config["DATABASE"], assessment_id, report, brand_tier
             )
+            _store_media(
+                app.config["DATABASE"], assessment_id,
+                Path(app.config["RESULTS"]) / assessment_id,
+            )
             return redirect(
                 url_for(
                     "show_assessment",
@@ -224,6 +229,7 @@ def create_app(test_config=None):
             abort(404)
         with closing_db(database) as connection:
             connection.execute("DELETE FROM assessments WHERE id = ?", (assessment_id,))
+            connection.execute("DELETE FROM media WHERE assessment_id = ?", (assessment_id,))
         for folder in (app.config["RESULTS"], app.config["UPLOADS"]):
             shutil.rmtree(Path(folder) / assessment_id, ignore_errors=True)
         return redirect(url_for("index", removed=1, _anchor="inventory"))
@@ -234,6 +240,14 @@ def create_app(test_config=None):
             abort(404)
         if filename not in MEDIA_FILENAMES:
             abort(404)
+        if not (Path(app.config["RESULTS"]) / assessment_id / filename).is_file():
+            # Serverless hosts keep files only briefly; fall back to the copy
+            # saved with the assessment.
+            data = _media_bytes(app.config["DATABASE"], assessment_id, filename)
+            if data is None:
+                abort(404)
+            return Response(data, mimetype="image/jpeg",
+                            headers={"Cache-Control": "private, max-age=86400"})
         return send_from_directory(
             Path(app.config["RESULTS"]) / assessment_id,
             filename,
@@ -394,6 +408,16 @@ def _initialize_database(database):
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS media (
+                assessment_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                data BLOB NOT NULL,
+                PRIMARY KEY (assessment_id, filename)
+            )
+            """
+        )
         existing = {row[1] for row in connection.execute("PRAGMA table_info(assessments)")}
         for column, kind in REVIEW_COLUMNS.items():
             if column not in existing:
@@ -439,6 +463,58 @@ def _save_assessment(database, assessment_id, report, brand_tier):
         )
 
 
+STORED_MEDIA = {
+    # filename to save: (source file, longest side in pixels)
+    **{f"{v}_3_annotated.jpg": (f"{v}_3_annotated.jpg", 1400) for v in ("front", "back")},
+    **{f"{v}_thumb.jpg": (f"{v}_3_annotated.jpg", 360) for v in ("front", "back")},
+    "assessment_sheet.jpg": ("assessment_sheet.jpg", 2000),
+}
+
+
+def _store_media(database, assessment_id, results_dir):
+    """Keep compressed copies of the result images with the assessment, so
+    they survive on hosts (like Vercel) where saved files vanish."""
+    rows = []
+    for name, (source, longest) in STORED_MEDIA.items():
+        path = Path(results_dir) / source
+        if not path.is_file():
+            continue
+        image = cv2.imread(str(path))
+        if image is None:
+            continue
+        height, width = image.shape[:2]
+        scale = longest / max(height, width)
+        if scale < 1:
+            image = cv2.resize(image, (round(width * scale), round(height * scale)),
+                               interpolation=cv2.INTER_AREA)
+        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 84])
+        if ok:
+            rows.append((assessment_id, name, encoded.tobytes()))
+    if rows:
+        with closing_db(database) as connection:
+            connection.executemany(
+                "INSERT OR REPLACE INTO media (assessment_id, filename, data) VALUES (?, ?, ?)",
+                rows,
+            )
+
+
+def _media_bytes(database, assessment_id, filename):
+    with closing_db(database) as connection:
+        row = connection.execute(
+            "SELECT data FROM media WHERE assessment_id = ? AND filename = ?",
+            (assessment_id, filename),
+        ).fetchone()
+    return bytes(row["data"]) if row else None
+
+
+def _media_src(database, assessment_id, filename, fallback):
+    """Inline the image into the page when a stored copy exists."""
+    data = _media_bytes(database, assessment_id, filename)
+    if data is None:
+        return url_for("media", assessment_id=assessment_id, filename=fallback)
+    return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+
+
 def _get_assessment(database, assessment_id):
     if not assessment_id.isalnum() or len(assessment_id) != 32:
         return None
@@ -471,10 +547,11 @@ def _recent_assessments(database, limit=24):
         item["title"] = profile["title"]
         item["day"] = _day(item["created_at"]) or item["created_at"][:10]
         item["category"] = profile["category"]
+        first = next(iter(views), None)
         item["thumb_url"] = (
-            url_for("media", assessment_id=item["id"],
-                    filename=f"{next(iter(views))}_3_annotated.jpg")
-            if views else None
+            _media_src(database, item["id"], f"{first}_thumb.jpg",
+                       fallback=f"{first}_3_annotated.jpg")
+            if first else None
         )
         items.append(item)
     return items
@@ -703,8 +780,9 @@ def _present_result(assessment_id, report, row=None):
         annotated = f"{name}_3_annotated.jpg"
         views.append({
             "name": name.title(),
-            "image_url": url_for(
-                "media", assessment_id=assessment_id, filename=annotated
+            "image_url": _media_src(
+                current_app.config["DATABASE"], assessment_id, annotated,
+                fallback=annotated,
             ),
             "damage_pct": view["damage_pct"],
             "defects": view["defects"],
