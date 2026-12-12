@@ -52,7 +52,7 @@ Rules:
 
 class GeminiGarmentInspector:
     def __init__(self):
-        api_key = os.getenv("GEMINI_API_KEY")
+        api_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip("\"'")
 
         if not api_key:
             raise ValueError(

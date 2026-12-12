@@ -163,13 +163,9 @@ def create_app(test_config=None):
             ), 503
         except RequestEntityTooLarge:
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception("Garment assessment failed")
-            return _render_index(
-                app,
-                error="Assessment failed. Check the server terminal for details and try again.",
-                form=form,
-            ), 500
+            return _render_index(app, error=_explain_failure(exc), form=form), 500
 
     @app.get("/assessments/<assessment_id>")
     def show_assessment(assessment_id):
@@ -294,6 +290,31 @@ class closing_db:
 
 
 @lru_cache(maxsize=1)
+def _explain_failure(exc):
+    """Turn an inspection failure into a message the seller can act on."""
+    code = getattr(exc, "code", None)
+    text = str(exc)
+    lowered = text.lower()
+    if "api key" in lowered or "api_key" in lowered or code in (401, 403):
+        reason = ("Gemini rejected the API key. Check that GEMINI_API_KEY on this "
+                  "server is copied exactly, with no quotes or spaces, then redeploy.")
+    elif code == 404 or "not found" in lowered:
+        reason = (f"The Gemini model '{os.environ.get('GEMINI_MODEL', 'default')}' was "
+                  "not found. Check GEMINI_MODEL on this server, or remove it.")
+    elif code == 429 or "quota" in lowered or "resource_exhausted" in lowered:
+        reason = "The Gemini free quota is used up for now. Wait a minute and try again."
+    elif code in (500, 502, 503, 504) or "overloaded" in lowered or "unavailable" in lowered:
+        reason = "Gemini is busy right now. Try again in a minute."
+    elif "timed out" in lowered or "timeout" in lowered:
+        reason = "Gemini took too long to answer. Try again, or use a smaller photo."
+    elif isinstance(exc, RuntimeError) and text:
+        reason = text
+    else:
+        reason = "Something unexpected went wrong. Try again."
+    detail = f"{type(exc).__name__}{f' {code}' if code else ''}"
+    return f"Assessment failed: {reason} ({detail})"
+
+
 def _has_api_key():
     """Re-read .env so a key added while the server runs is picked up."""
     if not os.environ.get("GEMINI_API_KEY"):
