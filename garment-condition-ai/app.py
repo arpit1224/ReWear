@@ -83,6 +83,8 @@ def create_app(test_config=None):
         return jsonify({
             "status": "ok",
             "inference_ready": _has_api_key(),
+            "key_check": _key_fingerprint(),
+            "model": os.environ.get("GEMINI_MODEL") or "default",
         })
 
     @app.get("/")
@@ -319,7 +321,23 @@ def _explain_failure(exc):
     else:
         reason = "Something unexpected went wrong. Try again."
     detail = f"{type(exc).__name__}{f' {code}' if code else ''}"
+    google_says = getattr(exc, "message", None)
+    if google_says:
+        detail += f": {str(google_says)[:160]}"
     return f"Assessment failed: {reason} ({detail})"
+
+
+def _key_fingerprint():
+    """A short, one-way code for comparing keys without revealing them."""
+    import hashlib
+
+    from garment_ai.gemini_assessor import clean_api_key
+
+    key = clean_api_key(os.environ.get("GEMINI_API_KEY"))
+    if not key:
+        return None
+    digest = hashlib.sha256(key.encode()).hexdigest()[:8]
+    return {"length": len(key), "fingerprint": digest}
 
 
 def _has_api_key():
