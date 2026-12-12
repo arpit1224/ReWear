@@ -295,7 +295,11 @@ def _explain_failure(exc):
     code = getattr(exc, "code", None)
     text = str(exc)
     lowered = text.lower()
-    if "api key" in lowered or "api_key" in lowered or code in (401, 403):
+    if type(exc).__name__ == "LocalProtocolError":
+        reason = ("The GEMINI_API_KEY saved on this server contains characters that "
+                  "cannot be sent (often a line break or a pasted 'GEMINI_API_KEY='). "
+                  "Re-enter only the key itself in the hosting settings, then redeploy.")
+    elif "api key" in lowered or "api_key" in lowered or code in (401, 403):
         reason = ("Gemini rejected the API key. Check that GEMINI_API_KEY on this "
                   "server is copied exactly, with no quotes or spaces, then redeploy.")
     elif code == 404 or "not found" in lowered:

@@ -19,6 +19,25 @@ NETWORK_ATTEMPTS = 3
 logger = logging.getLogger(__name__)
 
 
+def clean_api_key(raw):
+    """Recover the key from common copy-paste mistakes in hosting dashboards.
+
+    Handles a pasted "GEMINI_API_KEY=..." prefix, a whole .env file pasted
+    into the value box, surrounding quotes, and invisible characters.
+    """
+    if not raw:
+        return ""
+    lines = [line.strip() for line in str(raw).splitlines() if line.strip()]
+    chosen = next((l for l in lines if l.upper().startswith("GEMINI_API_KEY")), None)
+    if chosen is None:
+        chosen = next((l for l in lines if "=" not in l), lines[0] if lines else "")
+    if "=" in chosen and chosen.split("=", 1)[0].strip().upper().endswith("API_KEY"):
+        chosen = chosen.split("=", 1)[1]
+    chosen = chosen.strip().strip("\"'`")
+    # API keys are plain printable ASCII with no spaces.
+    return "".join(ch for ch in chosen if 33 <= ord(ch) <= 126)
+
+
 def _is_network_error(exc):
     """True for connection drops and timeouts from the HTTP layer."""
     module = type(exc).__module__ or ""
@@ -90,7 +109,7 @@ Rules:
 
 class GeminiGarmentInspector:
     def __init__(self):
-        api_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip("\"'")
+        api_key = clean_api_key(os.getenv("GEMINI_API_KEY"))
 
         if not api_key:
             raise ValueError(
