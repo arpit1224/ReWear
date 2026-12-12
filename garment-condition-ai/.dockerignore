@@ -9,3 +9,5 @@ runs/*
 colab_upload/*
 data/raw_images/*
 data/yolo_dataset/*
+.env
+.env.*

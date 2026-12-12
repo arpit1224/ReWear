@@ -21,7 +21,8 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from dotenv import load_dotenv
 
-load_dotenv()
+ENV_FILE = Path(__file__).resolve().with_name(".env")
+load_dotenv(ENV_FILE)
 
 from garment_ai.config import PROJECT_ROOT, load_config
 from garment_ai.gemini_pipeline import GeminiGarmentAssessor
@@ -81,7 +82,7 @@ def create_app(test_config=None):
 
         return jsonify({
             "status": "ok",
-            "inference_ready": bool(os.environ.get("GEMINI_API_KEY")),
+            "inference_ready": _has_api_key(),
         })
 
     @app.get("/")
@@ -266,7 +267,7 @@ def _render_index(app, error=None, form=None, **context):
         inventory=_inventory_summary(app.config["DATABASE"]),
         pricing=_pricing_public(config),
         grading=_grading_standard(config),
-        inference_ready=bool(app.config["ASSESSOR"] or os.environ.get("GEMINI_API_KEY")),
+        inference_ready=bool(app.config["ASSESSOR"]) or _has_api_key(),
         removed=request.args.get("removed") == "1",
         error=error,
         form=form or {},
@@ -293,7 +294,15 @@ class closing_db:
 
 
 @lru_cache(maxsize=1)
+def _has_api_key():
+    """Re-read .env so a key added while the server runs is picked up."""
+    if not os.environ.get("GEMINI_API_KEY"):
+        load_dotenv(ENV_FILE)
+    return bool(os.environ.get("GEMINI_API_KEY"))
+
+
 def _get_assessor():
+    _has_api_key()
     return GeminiGarmentAssessor(load_config())
 
 

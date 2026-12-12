@@ -7,6 +7,10 @@ services:
     envVars:
       - key: RENDER_DISK_PATH
         value: /var/data
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
     disk:
       name: rewear-data
       mountPath: /var/data
