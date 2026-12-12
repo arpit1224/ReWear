@@ -305,8 +305,11 @@ def _explain_failure(exc):
         reason = "The Gemini free quota is used up for now. Wait a minute and try again."
     elif code in (500, 502, 503, 504) or "overloaded" in lowered or "unavailable" in lowered:
         reason = "Gemini is busy right now. Try again in a minute."
-    elif "timed out" in lowered or "timeout" in lowered:
+    elif "timed out" in lowered or "timeout" in lowered or "Timeout" in type(exc).__name__:
         reason = "Gemini took too long to answer. Try again, or use a smaller photo."
+    elif type(exc).__module__.startswith(("httpx", "httpcore")):
+        reason = ("This server could not reach Gemini (network problem). "
+                  "Wait a moment and try again.")
     elif isinstance(exc, RuntimeError) and text:
         reason = text
     else:

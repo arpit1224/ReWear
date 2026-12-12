@@ -1,12 +1,50 @@
 
 import json
+import logging
 import os
+import time
+
+import cv2
+import numpy as np
 
 from google import genai
 from google.genai import types
 
 
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+MAX_SIDE = 1600          # photos are shrunk to this before upload
+REQUEST_TIMEOUT_MS = 90_000
+NETWORK_ATTEMPTS = 3
+
+logger = logging.getLogger(__name__)
+
+
+def _is_network_error(exc):
+    """True for connection drops and timeouts from the HTTP layer."""
+    module = type(exc).__module__ or ""
+    return module.startswith(("httpx", "httpcore")) or isinstance(
+        exc, (ConnectionError, TimeoutError)
+    )
+
+
+def _prepare_image(image_bytes, mime_type):
+    """Shrink large photos so the upload is small and quick."""
+    image = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        return image_bytes, mime_type
+    height, width = image.shape[:2]
+    scale = MAX_SIDE / max(height, width)
+    if scale < 1:
+        image = cv2.resize(
+            image, (round(width * scale), round(height * scale)),
+            interpolation=cv2.INTER_AREA,
+        )
+    elif len(image_bytes) < 1_500_000:
+        return image_bytes, mime_type
+    ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    if not ok:
+        return image_bytes, mime_type
+    return encoded.tobytes(), "image/jpeg"
 
 PROMPT = """
 You are a clothing quality inspector for a second-hand clothing marketplace.
@@ -59,7 +97,13 @@ class GeminiGarmentInspector:
                 "GEMINI_API_KEY is missing from environment variables."
             )
 
-        self.client = genai.Client(api_key=api_key)
+        self.client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                timeout=REQUEST_TIMEOUT_MS,
+                retry_options=types.HttpRetryOptions(attempts=3),
+            ),
+        )
 
     def inspect(self, image_path):
         extension = os.path.splitext(image_path)[1].lower()
@@ -77,20 +121,28 @@ class GeminiGarmentInspector:
         with open(image_path, "rb") as image_file:
             image_data = image_file.read()
 
-        response = self.client.models.generate_content(
-            model=MODEL_NAME,
-            contents=[
-                PROMPT,
-                types.Part.from_bytes(
-                    data=image_data,
-                    mime_type=mime_types[extension],
-                ),
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-            ),
-        )
+        image_data, mime_type = _prepare_image(image_data, mime_types[extension])
+
+        for attempt in range(1, NETWORK_ATTEMPTS + 1):
+            try:
+                response = self.client.models.generate_content(
+                    model=MODEL_NAME,
+                    contents=[
+                        PROMPT,
+                        types.Part.from_bytes(data=image_data, mime_type=mime_type),
+                    ],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.1,
+                    ),
+                )
+                break
+            except Exception as exc:
+                if not _is_network_error(exc) or attempt == NETWORK_ATTEMPTS:
+                    raise
+                logger.warning("Gemini network error (%s), retrying %d/%d",
+                               type(exc).__name__, attempt, NETWORK_ATTEMPTS)
+                time.sleep(1.5 * attempt)
 
         try:
             result = json.loads(response.text)
