@@ -280,7 +280,65 @@
      Uploads: preview, drag & drop and an instant photo check
      ======================================================================= */
   const ACCEPTED = ["image/jpeg", "image/png", "image/webp"];
-  const MAX_BYTES = 12 * 1024 * 1024;
+  const UPLOAD_LIMIT = 4 * 1024 * 1024;    // the host rejects bigger requests (Vercel: 4.5 MB)
+  const SHRINK_ABOVE = 1.2 * 1024 * 1024;
+  const MAX_SIDE = 1600;
+
+  // Phone photos are often 5-12 MB. Shrink them on the device before upload,
+  // so the request stays under the host's limit and sends quickly on mobile data.
+  function loadImage(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("unreadable")); };
+      img.src = url;
+    });
+  }
+
+  async function shrinkPhoto(file) {
+    const needsConvert = file.type && !ACCEPTED.includes(file.type);
+    if (!needsConvert && file.size <= SHRINK_ABOVE) return file;
+    const img = await loadImage(file);
+    const scale = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    let quality = 0.86;
+    let blob = await new Promise((r) => canvas.toBlob(r, "image/jpeg", quality));
+    while (blob && blob.size > UPLOAD_LIMIT / 2 && quality > 0.5) {
+      quality -= 0.12;
+      blob = await new Promise((r) => canvas.toBlob(r, "image/jpeg", quality));
+    }
+    if (!blob) throw new Error("encode failed");
+    const name = (file.name || "photo").replace(/\.[^.]+$/, "") + ".jpg";
+    return new File([blob], name, { type: "image/jpeg", lastModified: Date.now() });
+  }
+
+  async function prepareUpload(side, input, preview) {
+    const original = input.files[0];
+    if (!original) return;
+    let file = original;
+    try {
+      file = await shrinkPhoto(original);
+    } catch {
+      file = original;   // could not decode here; the size check decides
+    }
+    if (file !== original) {
+      try {
+        const transfer = new DataTransfer();
+        transfer.items.add(file);
+        input.files = transfer.files;
+      } catch {
+        /* very old browser: keep the original */
+      }
+    }
+    setPreview(side, input, preview, original);
+  }
   const formError = $("[data-form-error]");
   function showFormError(message) {
     if (!formError) return;
@@ -461,13 +519,13 @@
     body.append(title, palette, paletteLabel, metrics, verdict);
   }
 
-  function setPreview(side, input, preview) {
+  function setPreview(side, input, preview, original) {
     const file = input.files[0];
     if (!file) return;
     const drop = input.closest(".drop");
     const problem = file.type && !ACCEPTED.includes(file.type)
       ? `${file.name} is not a JPG, PNG or WEBP photo.`
-      : file.size > MAX_BYTES ? `${file.name} is ${(file.size / 1048576).toFixed(1)} MB. Keep each photo under 12 MB.` : "";
+      : file.size > UPLOAD_LIMIT ? `${file.name} is ${(file.size / 1048576).toFixed(1)} MB, too large to send. Try a smaller photo.` : "";
     if (problem) {
       drop.classList.remove("is-invalid");
       void drop.offsetWidth;
@@ -493,7 +551,7 @@
     change.textContent = "CHANGE";
     preview.classList.add("has-image");
     preview.replaceChildren(image, chip, change);
-    showReading(side, file);
+    showReading(side, original || file);
   }
 
   for (const side of ["front", "back"]) {
@@ -501,7 +559,7 @@
     const preview = $(`#${side}-preview`);
     if (!input || !preview) continue;
     const drop = input.closest(".drop");
-    input.addEventListener("change", () => setPreview(side, input, preview));
+    input.addEventListener("change", () => prepareUpload(side, input, preview));
     ["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("is-dragover"); }));
     ["dragleave", "dragend", "drop"].forEach((t) => drop.addEventListener(t, (e) => {
       if (t === "dragleave" && drop.contains(e.relatedTarget)) return;
@@ -537,6 +595,11 @@
       event.preventDefault();
       showFormError("Add the original price, so the formula has something to start from.");
       priceInput?.focus();
+      return;
+    }
+    if (files.reduce((sum, f) => sum + f.size, 0) > UPLOAD_LIMIT) {
+      event.preventDefault();
+      showFormError("Together the photos are too large to send. Use only the front photo, or smaller photos.");
       return;
     }
     if (!files.length) {
