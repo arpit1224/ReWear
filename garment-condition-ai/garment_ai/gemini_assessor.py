@@ -8,15 +8,34 @@ import cv2
 import numpy as np
 
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+# Tried in order when the main model is overloaded or out of quota. Each
+# model has its own capacity and free quota, so a spike on one rarely hits all.
+FALLBACK_MODELS = os.getenv(
+    "GEMINI_FALLBACK_MODELS", "gemini-3.1-flash-lite,gemini-2.5-flash"
+)
+# Errors that mean "this model cannot serve you right now"; another might.
+SWITCH_MODEL_CODES = {429, 500, 502, 503, 504}
+BUSY_COOLDOWN_S = 120    # skip a busy model for this long before trying it again
 MAX_SIDE = 1600          # photos are shrunk to this before upload
 REQUEST_TIMEOUT_MS = 90_000
 NETWORK_ATTEMPTS = 3
 
 logger = logging.getLogger(__name__)
+
+# model name -> time.monotonic() until which it is treated as busy
+_busy_until = {}
+
+
+def _model_chain():
+    """Models to try, main one first, recently busy ones moved to the end."""
+    names = [MODEL_NAME] + [m.strip() for m in FALLBACK_MODELS.split(",")]
+    names = list(dict.fromkeys(n for n in names if n))
+    now = time.monotonic()
+    return sorted(names, key=lambda n: _busy_until.get(n, 0) > now)
 
 
 def clean_api_key(raw):
@@ -142,26 +161,7 @@ class GeminiGarmentInspector:
 
         image_data, mime_type = _prepare_image(image_data, mime_types[extension])
 
-        for attempt in range(1, NETWORK_ATTEMPTS + 1):
-            try:
-                response = self.client.models.generate_content(
-                    model=MODEL_NAME,
-                    contents=[
-                        PROMPT,
-                        types.Part.from_bytes(data=image_data, mime_type=mime_type),
-                    ],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.1,
-                    ),
-                )
-                break
-            except Exception as exc:
-                if not _is_network_error(exc) or attempt == NETWORK_ATTEMPTS:
-                    raise
-                logger.warning("Gemini network error (%s), retrying %d/%d",
-                               type(exc).__name__, attempt, NETWORK_ATTEMPTS)
-                time.sleep(1.5 * attempt)
+        response = self._generate_with_fallback(image_data, mime_type)
 
         try:
             result = json.loads(response.text)
@@ -186,3 +186,56 @@ class GeminiGarmentInspector:
             raise RuntimeError("Gemini returned an invalid defects list.")
 
         return result
+
+    def _generate_with_fallback(self, image_data, mime_type):
+        """Ask the main model; if it is overloaded, move on to the fallbacks.
+
+        If every model fails, the main model's error is raised so the seller
+        sees the real reason (busy, quota, bad key...).
+        """
+        first_error = None
+        for model in _model_chain():
+            try:
+                response = self._generate(model, image_data, mime_type)
+            except errors.APIError as exc:
+                is_main = model == MODEL_NAME
+                if first_error is None or is_main:
+                    first_error = exc
+                if exc.code in SWITCH_MODEL_CODES:
+                    _busy_until[model] = time.monotonic() + BUSY_COOLDOWN_S
+                    logger.warning("Gemini model %s unavailable (%s), trying next",
+                                   model, exc.code)
+                    continue
+                # A fallback that does not exist for this key is skipped;
+                # a wrong main model is a setup error the seller must see.
+                if exc.code == 404 and not is_main:
+                    logger.warning("Fallback Gemini model %s not found, skipping", model)
+                    continue
+                raise
+            _busy_until.pop(model, None)
+            if model != MODEL_NAME:
+                logger.info("Assessed with fallback Gemini model %s", model)
+            return response
+        raise first_error
+
+    def _generate(self, model, image_data, mime_type):
+        """One model call, retried on dropped connections."""
+        for attempt in range(1, NETWORK_ATTEMPTS + 1):
+            try:
+                return self.client.models.generate_content(
+                    model=model,
+                    contents=[
+                        PROMPT,
+                        types.Part.from_bytes(data=image_data, mime_type=mime_type),
+                    ],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.1,
+                    ),
+                )
+            except Exception as exc:
+                if not _is_network_error(exc) or attempt == NETWORK_ATTEMPTS:
+                    raise
+                logger.warning("Gemini network error (%s), retrying %d/%d",
+                               type(exc).__name__, attempt, NETWORK_ATTEMPTS)
+                time.sleep(1.5 * attempt)

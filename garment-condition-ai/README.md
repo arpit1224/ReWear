@@ -52,6 +52,11 @@ GEMINI_API_KEY=your-key-here
 GEMINI_MODEL=gemini-3.5-flash-lite
 ```
 
+If that model is overloaded (error 503) or out of free quota (429), the app automatically tries
+`gemini-3.1-flash-lite`, then `gemini-2.5-flash`. To change that list, set
+`GEMINI_FALLBACK_MODELS` to comma-separated model names, or leave it empty (`GEMINI_FALLBACK_MODELS=`)
+to turn fallback off.
+
 Then install the website requirements and start the app:
 
 ```powershell
