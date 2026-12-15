@@ -74,6 +74,17 @@ If PowerShell says *running scripts is disabled*, skip the activate line and use
 
 ### 3b. Mac (Terminal)
 
+**Easiest:** open Terminal in the `garment-condition-ai` folder and run:
+
+```bash
+bash start-mac.sh
+```
+
+It checks Python, installs everything the first time, asks for the API key if `.env` is missing, picks a free
+port and opens the browser. Later runs start in seconds.
+
+**Or step by step:**
+
 Check your Python version with `python3 --version`. If it is older than 3.12 or missing, install it from
 [python.org](https://www.python.org/downloads/macos/) or with Homebrew (`brew install python@3.12`).
 
