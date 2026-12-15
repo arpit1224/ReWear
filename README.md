@@ -33,16 +33,21 @@ Brand factor: budget × 0.90, mid-range × 1.00, premium × 1.20.
 The rules and factors live in [`config.yaml`](garment-condition-ai/config.yaml). They are first estimates
 and have not yet been checked against real resale prices.
 
-## Run it on your computer (Windows)
+## Run it on your computer
 
-You need Python 3.12 and a free Gemini API key from Google AI Studio.
+You need **Python 3.12** and a free **Gemini API key** from
+[Google AI Studio](https://aistudio.google.com/apikey).
 
-```powershell
-cd garment-condition-ai
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+### 1. Get the code
+
+```bash
+git clone https://github.com/arpit1224/ReWear.git
+cd ReWear/garment-condition-ai
 ```
+
+(Or download the ZIP from GitHub, unzip it, and open the `garment-condition-ai` folder in a terminal.)
+
+### 2. Add your API key
 
 Create a file named `.env` inside `garment-condition-ai` containing:
 
@@ -51,13 +56,45 @@ GEMINI_API_KEY=your-key-here
 GEMINI_MODEL=gemini-3.5-flash-lite
 ```
 
-Then start the site and open http://127.0.0.1:5000:
+Never commit `.env`. It is listed in `.gitignore` so it stays on your computer.
+
+### 3a. Windows (PowerShell)
 
 ```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 python app.py
 ```
 
-Never commit `.env`. It is listed in `.gitignore` so it stays on your computer.
+Open http://127.0.0.1:5000.
+
+If PowerShell says *running scripts is disabled*, skip the activate line and use
+`.venv\Scripts\python.exe -m pip install -r requirements.txt`, then `.venv\Scripts\python.exe app.py`.
+
+### 3b. Mac (Terminal)
+
+Check your Python version with `python3 --version`. If it is older than 3.12 or missing, install it from
+[python.org](https://www.python.org/downloads/macos/) or with Homebrew (`brew install python@3.12`).
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+PORT=5001 python app.py
+```
+
+Open http://127.0.0.1:5001.
+
+On a Mac, port 5000 is usually taken by **AirPlay Receiver**, which is why the commands above use 5001. If
+you see *Address already in use*, pick another number, such as `PORT=5050`.
+
+Next time, only the last two steps are needed: `source .venv/bin/activate`, then `PORT=5001 python app.py`.
+
+### Stopping and restarting
+
+Press **Ctrl+C** in the terminal to stop the site. Restart it after changing `.env` or the page templates.
+If the page looks old after an update, hard-refresh with **Ctrl+F5** (Windows) or **Cmd+Shift+R** (Mac).
 
 ## Put it online (Vercel)
 
@@ -91,9 +128,9 @@ garment-condition-ai/
 └── step1_…step5_*.py       earlier approach: training a YOLO detector (see below)
 ```
 
-Run the tests with:
+Run the tests from the `garment-condition-ai` folder, with the virtual environment active (Windows or Mac):
 
-```powershell
+```bash
 python -m unittest tests.test_app
 ```
 
