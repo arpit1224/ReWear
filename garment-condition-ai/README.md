@@ -11,6 +11,10 @@ Give it a photo of the front and/or back of a second-hand garment. It will:
 
 The assessment pipeline can be run from the command line or through the local Flask website (`python app.py`).
 
+> **Note:** the website now inspects photos with Google Gemini instead of the YOLO model below, because the
+> YOLO model has not been trained on real annotations yet. The YOLO steps further down are kept for the
+> training route. For the project overview, see the [main README](../README.md).
+
 ```
 photo(s) ─► preprocessing ─► garment mask ─► YOLO hole/stain masks ─► damage % ─► grade ─► price ─► report + images
             (resize, Lab     (OpenCV GrabCut   (trained on your         (union of     (rules +   (base × condition
@@ -40,18 +44,26 @@ real appraisal or pricing.
 
 ## Run the local website (Windows)
 
-From the project folder, install the Python requirements into your virtual environment and start the app:
+The website uses Google Gemini to inspect photos, so it needs a Gemini API key. Create a file named `.env`
+in this folder:
+
+```
+GEMINI_API_KEY=your-key-here
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
+
+Then install the website requirements and start the app:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements-training.txt
+pip install -r requirements.txt
 python app.py
 ```
 
 Open `http://127.0.0.1:5000` in your browser. Upload a front photo (back is optional), enter the original or
 reference price, and choose a brand tier. The website displays the condition estimate, visible-damage
 percentage, annotated views and configured price calculation. Assessments are saved locally and shown in
-the recent-history list. Keep the server running in the terminal while using the site.
+the inventory. Keep the server running in the terminal while using the site.
 
 Every new assessment starts as **Needs your check**. On the result, the seller confirms or corrects the A–D
 grade and can set their own price (left empty, the formula price for the chosen grade is used). Checked
@@ -59,35 +71,38 @@ pieces count as **Ready to list**. The inventory, the listing copy and `/invento
 final grade and price, and the CSV keeps the AI's original grade and price next to them, so you can
 compare the two when you calibrate the factors in `config.yaml`.
 
-This is a local development prototype, not a public production service: it has no staff accounts or
-multi-user access controls. Its model and pricing estimates need real annotated data and resale-sales
-validation before they can be used commercially.
+This is a prototype, not a production service: it has no staff accounts or multi-user access controls.
+Gemini's damage percentages are visual estimates, and the pricing factors need resale-sales validation
+before commercial use.
 
 ## Deploy the website to Vercel
 
-Vercel deployment uses [vercel.json](vercel.json) and [requirements-vercel.txt](requirements-vercel.txt),
-which intentionally exclude Ultralytics/PyTorch. That keeps the serverless bundle below Vercel's 250 MB limit.
+Vercel uses [vercel.json](vercel.json) and installs [requirements.txt](requirements.txt), which has no
+PyTorch/Ultralytics, so the bundle stays small.
 
-In the Vercel project settings:
+1. Import the repository. Set **Root Directory** to this folder (`garment-condition-ai`), and leave
+   **Framework Preset** as *Other*.
+2. Under **Environment Variables**, add `GEMINI_API_KEY` (and optionally `GEMINI_MODEL`). Paste only the key
+   itself.
+3. Deploy, then open `/api/health`. It should show `"inference_ready": true`. Its `key_check` fingerprint
+   lets you compare the deployed key with your local one without revealing either.
 
-1. Choose **Other** as the framework preset.
-2. Set the root directory to the folder that contains `app.py` and `vercel.json`.
-3. Deploy from the `main` branch.
+On the free plan:
 
-The hosted website can open and accept uploads, but YOLO inference requires a host with enough memory for
-PyTorch (for example, a VM or GPU service). Vercel will display a clear 503 message instead of crashing.
+- **Photo size:** requests over 4.5 MB are rejected, so the browser shrinks large photos before upload.
+- **Storage:** files and the SQLite database live in temporary storage, so the inventory is not permanent.
+  Each result keeps its own photo in the database, so new results always display.
 
-## Deploy the full application on Render
+## Deploy on Render (permanent storage)
 
-The repository includes [Dockerfile](Dockerfile) and [render.yaml](render.yaml) for a Render Blueprint deployment:
+[Dockerfile](Dockerfile) and [render.yaml](render.yaml) define a Render Blueprint with a 1 GB disk for the
+database and images:
 
-1. Push the repository to GitHub.
-2. Open Render and choose **New → Blueprint**.
-3. Select the repository.
-4. Render installs [requirements-training.txt](requirements-training.txt), including Ultralytics/PyTorch and Gunicorn.
-5. Open the public Render URL. `/api/health` should report `inference_ready: true`.
+1. Open Render and choose **New → Blueprint**, then select the repository.
+2. When asked, enter `GEMINI_API_KEY`.
+3. Open the public URL. `/api/health` should report `inference_ready: true`.
 
-Render runs the complete Flask UI and YOLO pipeline. Do not use the Vercel URL for assessments.
+Render's persistent disk needs a paid instance; on the free plan, storage is temporary as on Vercel.
 
 ---
 
